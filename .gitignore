@@ -1,1 +1,5 @@
-/target
+/target/
+/node_modules/
+/my-app/node_modules/
+.forge/
+*.save
