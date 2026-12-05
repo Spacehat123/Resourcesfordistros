@@ -63,13 +63,14 @@ struct PackageEngines {
 
 #[derive(Debug, Deserialize)]
 struct InstalledPackage {
+    name: Option<String>,
     version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PackageLock {
     #[serde(rename = "lockfileVersion")]
-    lockfile_version: Option<u32>,
+    lockfile_version: u32,
 
     #[serde(default)]
     packages: BTreeMap<String, LockedPackage>,
@@ -359,23 +360,198 @@ fn check_compatibility(
         "MISMATCH"
     }
 }
-fn valid_dependency_name(name: &str) -> bool {
-    let parts: Vec<&str> = name.split('/').collect();
+/// A single deviation from npm's package-name rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageNameIssue {
+    Empty,
+    LeadingOrTrailingWhitespace,
+    StartsWithPeriod,
+    StartsWithHyphen,
+    StartsWithUnderscore,
+    ReservedName,
+    MalformedScope,
+    EmptyScope,
+    EmptyPackageName,
+    MultipleSlashes,
+    NonUrlSafeCharacters,
+    TooLong,
+    Uppercase,
+    SpecialCharacters,
+    CoreModuleName,
+}
 
-    if name.starts_with('@') {
-        parts.len() == 2
-            && parts.iter().all(|part| {
-                !part.is_empty()
-                    && *part != "."
-                    && *part != ".."
-                    && !part.contains('\\')
-            })
+/// npm separates hard errors from warnings: warnings are still accepted for
+/// already-published packages (`validForOldPackages`), but not for new ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PackageNameValidation {
+    Valid,
+    LegacyOnly(Vec<PackageNameIssue>),
+    Invalid(Vec<PackageNameIssue>),
+}
+
+impl PackageNameValidation {
+    fn valid_for_new_packages(&self) -> bool {
+        matches!(self, Self::Valid)
+    }
+
+    fn valid_for_old_packages(&self) -> bool {
+        !matches!(self, Self::Invalid(_))
+    }
+}
+
+fn is_node_core_module(lowercase_name: &str) -> bool {
+    matches!(
+        lowercase_name,
+        "assert"
+            | "async_hooks"
+            | "buffer"
+            | "child_process"
+            | "cluster"
+            | "console"
+            | "constants"
+            | "crypto"
+            | "dgram"
+            | "diagnostics_channel"
+            | "dns"
+            | "domain"
+            | "events"
+            | "fs"
+            | "http"
+            | "http2"
+            | "https"
+            | "inspector"
+            | "module"
+            | "net"
+            | "os"
+            | "path"
+            | "perf_hooks"
+            | "process"
+            | "punycode"
+            | "querystring"
+            | "readline"
+            | "repl"
+            | "stream"
+            | "string_decoder"
+            | "sys"
+            | "test"
+            | "timers"
+            | "tls"
+            | "trace_events"
+            | "tty"
+            | "url"
+            | "util"
+            | "v8"
+            | "vm"
+            | "wasi"
+            | "worker_threads"
+            | "zlib"
+    )
+}
+
+fn is_url_safe_name_character(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')')
+}
+
+/// Classify a package name using npm's rules.
+///
+/// Classifies package names using npm's distinction between hard errors and
+/// legacy-only warnings. Dependency declarations may refer to packages that
+/// were published under older naming rules, so those names remain acceptable
+/// for inspection while still being distinguishable from new-package names.
+fn classify_package_name(name: &str) -> PackageNameValidation {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    if name.is_empty() {
+        errors.push(PackageNameIssue::Empty);
+    }
+    if name.trim() != name {
+        errors.push(PackageNameIssue::LeadingOrTrailingWhitespace);
+    }
+    if name.starts_with('.') {
+        errors.push(PackageNameIssue::StartsWithPeriod);
+    }
+    if name.starts_with('-') {
+        errors.push(PackageNameIssue::StartsWithHyphen);
+    }
+    if name.starts_with('_') {
+        errors.push(PackageNameIssue::StartsWithUnderscore);
+    }
+
+    let lowercase = name.to_ascii_lowercase();
+    if lowercase == "node_modules" || lowercase == "favicon.ico" {
+        errors.push(PackageNameIssue::ReservedName);
+    }
+
+    // Split the optional `@scope/` prefix from the package segment. A scoped
+    // name has exactly one slash; no segment may contain another.
+    let segments = if let Some(rest) = name.strip_prefix('@') {
+        match rest.split_once('/') {
+            Some((scope, package)) => {
+                if scope.is_empty() {
+                    errors.push(PackageNameIssue::EmptyScope);
+                }
+                if package.is_empty() {
+                    errors.push(PackageNameIssue::EmptyPackageName);
+                }
+                if package.contains('/') {
+                    errors.push(PackageNameIssue::MultipleSlashes);
+                }
+                Some((Some(scope), package))
+            }
+            None => {
+                errors.push(PackageNameIssue::MalformedScope);
+                None
+            }
+        }
+    } else if name.contains('/') {
+        errors.push(PackageNameIssue::MultipleSlashes);
+        None
     } else {
-        parts.len() == 1
-            && !name.is_empty()
-            && name != "."
-            && name != ".."
-            && !name.contains('\\')
+        Some((None, name))
+    };
+
+    if name.len() > 214 {
+        warnings.push(PackageNameIssue::TooLong);
+    }
+    if name != lowercase {
+        warnings.push(PackageNameIssue::Uppercase);
+    }
+    if is_node_core_module(&lowercase) {
+        warnings.push(PackageNameIssue::CoreModuleName);
+    }
+
+    if let Some((scope, package)) = segments {
+        for segment in scope.into_iter().chain(std::iter::once(package)) {
+            if !segment.chars().all(is_url_safe_name_character) {
+                errors.push(PackageNameIssue::NonUrlSafeCharacters);
+            }
+        }
+
+        if package
+            .chars()
+            .any(|c| matches!(c, '~' | '\'' | '!' | '(' | ')' | '*'))
+        {
+            warnings.push(PackageNameIssue::SpecialCharacters);
+        }
+    }
+
+    if !errors.is_empty() {
+        PackageNameValidation::Invalid(errors)
+    } else if !warnings.is_empty() {
+        PackageNameValidation::LegacyOnly(warnings)
+    } else {
+        PackageNameValidation::Valid
+    }
+}
+
+fn valid_dependency_name(name: &str) -> bool {
+    let validation = classify_package_name(name);
+    match &validation {
+        PackageNameValidation::Valid => validation.valid_for_new_packages(),
+        PackageNameValidation::LegacyOnly(_) => validation.valid_for_old_packages(),
+        PackageNameValidation::Invalid(_) => false,
     }
 }
 
@@ -396,15 +572,23 @@ fn detect_dependency(
     }
 
     match fs::read_to_string(manifest) {
-        Ok(contents) => {
-            match serde_json::from_str::<InstalledPackage>(&contents) {
-                Ok(package) => match package.version {
+        Ok(contents) => match serde_json::from_str::<InstalledPackage>(&contents) {
+            Ok(package) => {
+                match package.name.as_deref() {
+                    Some(installed_name) if installed_name != name => {
+                        return "NAME MISMATCH".to_string();
+                    }
+                    None => return "NAME UNKNOWN".to_string(),
+                    Some(_) => {}
+                }
+
+                match package.version {
                     Some(version) => format!("INSTALLED ({version})"),
                     None => "VERSION UNKNOWN".to_string(),
-                },
-                Err(_) => "UNREADABLE".to_string(),
+                }
             }
-        }
+            Err(_) => "UNREADABLE".to_string(),
+        },
         Err(_) => "UNREADABLE".to_string(),
     }
 }
@@ -455,25 +639,245 @@ fn print_dependency_group(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DependencySpec {
+    SemverRange(String),
+    Alias(String),
+    Workspace(String),
+    File(String),
+    Link(String),
+    LocalPath(String),
+    Git(String),
+    Tarball(String),
+    DistTag(String),
+    Invalid(String),
+}
+
+fn is_valid_dist_tag(spec: &str) -> bool {
+    !spec.is_empty()
+        && !spec.chars().any(char::is_whitespace)
+        && spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn valid_git_reference(spec: &str) -> bool {
+    if spec.is_empty() || spec.chars().any(char::is_whitespace) {
+        return false;
+    }
+
+    let without_ref = spec.split_once('#').map_or(spec, |(url, _)| url);
+    if without_ref.is_empty() {
+        return false;
+    }
+
+    if let Some(rest) = without_ref.strip_prefix("git+") {
+        for scheme in ["https://", "http://", "ssh://"] {
+            if let Some(remote) = rest.strip_prefix(scheme) {
+                return remote.split_once('/').is_some_and(|(host, path)| {
+                    !host.is_empty() && !path.is_empty()
+                });
+            }
+        }
+        if let Some(path) = rest.strip_prefix("file://") {
+            return !path.trim_matches('/').is_empty();
+        }
+        return false;
+    }
+
+    if let Some(rest) = without_ref.strip_prefix("git://") {
+        return rest.split('/').next().is_some_and(|host| !host.is_empty())
+            && rest.contains('/');
+    }
+
+    if let Some(rest) = without_ref.strip_prefix("git@") {
+        return rest.split_once(':').is_some_and(|(host, path)| {
+            !host.is_empty() && !path.is_empty() && path.contains('/')
+        });
+    }
+
+    for prefix in ["github:", "gitlab:", "bitbucket:", "gist:"] {
+        if let Some(rest) = without_ref.strip_prefix(prefix) {
+            let mut parts = rest.split('/');
+            return parts.next().is_some_and(|part| !part.is_empty())
+                && parts.next().is_some_and(|part| !part.is_empty())
+                && parts.next().is_none();
+        }
+    }
+
+    if without_ref.starts_with("https://") || without_ref.starts_with("http://") {
+        let Some((_, authority_and_path)) = without_ref.split_once("://") else {
+            return false;
+        };
+        let Some((authority, path)) = authority_and_path.split_once('/') else {
+            return false;
+        };
+        if authority.is_empty() || path.is_empty() {
+            return false;
+        }
+        return authority.eq_ignore_ascii_case("github.com")
+            || authority.eq_ignore_ascii_case("www.github.com");
+    }
+
+    // npm's GitHub shorthand: owner/repository, optionally followed by #ref.
+    let mut parts = without_ref.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let repo = parts.next().unwrap_or_default();
+    !owner.is_empty()
+        && !repo.is_empty()
+        && parts.next().is_none()
+        && !owner.starts_with('@')
+        && !owner.starts_with('.')
+        && !repo.starts_with('.')
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && repo.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn valid_http_url(spec: &str) -> bool {
+    if spec.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = spec.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !authority.starts_with('.')
+        && !path.is_empty()
+}
+
+fn classify_registry_spec(spec: &str) -> Option<DependencySpec> {
+    // Registry package specs have the form [@scope/]name[@version|range|tag].
+    // Use the final '@' so scoped names retain their leading '@'.
+    let suffix_at = spec.rfind('@').filter(|index| *index > 0);
+    let (name, selector) = match suffix_at {
+        Some(index) => (&spec[..index], Some(&spec[index + 1..])),
+        None => (spec, None),
+    };
+
+    if !valid_dependency_name(name) {
+        return None;
+    }
+    if let Some(selector) = selector {
+        if selector.is_empty() {
+            return None;
+        }
+        if Range::parse(selector).is_err() && !is_valid_dist_tag(selector) {
+            return None;
+        }
+    }
+    Some(DependencySpec::DistTag(spec.to_string()))
+}
+
+fn classify_dependency_spec(spec: &str) -> DependencySpec {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed != spec {
+        return DependencySpec::Invalid(spec.to_string());
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("npm:") {
+        return match classify_registry_spec(rest) {
+            Some(_) => DependencySpec::Alias(trimmed.to_string()),
+            None => DependencySpec::Invalid(spec.to_string()),
+        };
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("workspace:") {
+        let valid_selector = matches!(rest, "*" | "^" | "~")
+            || (!rest.is_empty()
+                && (Range::parse(rest).is_ok() || is_valid_dist_tag(rest)));
+        return if valid_selector {
+            DependencySpec::Workspace(trimmed.to_string())
+        } else {
+            DependencySpec::Invalid(spec.to_string())
+        };
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("file:") {
+        return if !rest.is_empty() && !rest.chars().any(char::is_control) {
+            DependencySpec::File(trimmed.to_string())
+        } else {
+            DependencySpec::Invalid(spec.to_string())
+        };
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("link:") {
+        return if !rest.is_empty() && !rest.chars().any(char::is_control) {
+            DependencySpec::Link(trimmed.to_string())
+        } else {
+            DependencySpec::Invalid(spec.to_string())
+        };
+    }
+
+    if trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+    {
+        return DependencySpec::LocalPath(trimmed.to_string());
+    }
+
+    if valid_git_reference(trimmed) {
+        return DependencySpec::Git(trimmed.to_string());
+    }
+
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return if valid_http_url(trimmed) {
+            DependencySpec::Tarball(trimmed.to_string())
+        } else {
+            DependencySpec::Invalid(spec.to_string())
+        };
+    }
+
+    if Range::parse(trimmed).is_ok() {
+        return DependencySpec::SemverRange(trimmed.to_string());
+    }
+
+    if is_valid_dist_tag(trimmed) {
+        return DependencySpec::DistTag(trimmed.to_string());
+    }
+
+    DependencySpec::Invalid(spec.to_string())
+}
+
 fn check_npm_requirement(
     required: &str,
     detected: &str,
 ) -> &'static str {
-    let Ok(range) = Range::parse(required.trim()) else {
-        return "INVALID REQUIREMENT";
-    };
+    match classify_dependency_spec(required) {
+        DependencySpec::SemverRange(range_str) => {
+            let Ok(range) = Range::parse(&range_str) else {
+                return "INVALID REQUIREMENT";
+            };
 
-    // Node prints versions with a leading "v".
-    let detected = detected.trim().trim_start_matches('v');
+            // Node prints versions with a leading "v".
+            let detected = detected.trim().trim_start_matches('v');
 
-    let Ok(version) = Version::parse(detected) else {
-        return "UNVERIFIED";
-    };
+            let Ok(version) = Version::parse(detected) else {
+                return "UNVERIFIED";
+            };
 
-    if version.satisfies(&range) {
-        "COMPATIBLE"
-    } else {
-        "MISMATCH"
+            if version.satisfies(&range) {
+                "COMPATIBLE"
+            } else {
+                "MISMATCH"
+            }
+        }
+        DependencySpec::Invalid(_) => "INVALID REQUIREMENT",
+        DependencySpec::Alias(_)
+        | DependencySpec::Workspace(_)
+        | DependencySpec::File(_)
+        | DependencySpec::Link(_)
+        | DependencySpec::LocalPath(_)
+        | DependencySpec::Git(_)
+        | DependencySpec::Tarball(_)
+        | DependencySpec::DistTag(_) => "UNVERIFIED",
     }
 }
 
@@ -518,6 +922,10 @@ fn installation_status(
         }
     } else if installed == "MISSING" {
         "NOT INSTALLED"
+    } else if installed == "NAME MISMATCH" {
+        "NAME MISMATCH"
+    } else if installed == "NAME UNKNOWN" {
+        "NAME UNKNOWN"
     } else {
         "UNVERIFIED"
     }
@@ -734,18 +1142,57 @@ enum LockfileParse {
     Malformed(String),
     UnsupportedVersion(u32),
     UnknownVersion,
+    InvalidStructure(String),
 }
 
 fn parse_lockfile(contents: &str) -> LockfileParse {
-    let lock: PackageLock = match serde_json::from_str(contents) {
-        Ok(lock) => lock,
+    let value: serde_json::Value = match serde_json::from_str(contents) {
+        Ok(value) => value,
         Err(error) => return LockfileParse::Malformed(error.to_string()),
     };
 
-    match lock.lockfile_version {
-        Some(2 | 3) => LockfileParse::Loaded(lock),
-        Some(version) => LockfileParse::UnsupportedVersion(version),
-        None => LockfileParse::UnknownVersion,
+    let Some(object) = value.as_object() else {
+        return LockfileParse::InvalidStructure(
+            "lockfile root must be a JSON object".to_string(),
+        );
+    };
+
+    let version = match object.get("lockfileVersion") {
+        None => return LockfileParse::UnknownVersion,
+        Some(version) => match version.as_u64() {
+            Some(version) if version <= u32::MAX as u64 => version as u32,
+            _ => {
+                return LockfileParse::InvalidStructure(
+                    "`lockfileVersion` must be an integer".to_string(),
+                )
+            }
+        },
+    };
+
+    match version {
+        2 | 3 => {}
+        version => return LockfileParse::UnsupportedVersion(version),
+    }
+
+    // `packages` is required for v2/v3 lockfiles. `#[serde(default)]` would
+    // otherwise turn a missing field into an empty, apparently valid lockfile.
+    match object.get("packages") {
+        Some(serde_json::Value::Object(_)) => {}
+        Some(_) => {
+            return LockfileParse::InvalidStructure(
+                "`packages` must be an object".to_string(),
+            )
+        }
+        None => {
+            return LockfileParse::InvalidStructure(
+                "missing required `packages` field".to_string(),
+            )
+        }
+    }
+
+    match serde_json::from_value::<PackageLock>(value) {
+        Ok(lock) => LockfileParse::Loaded(lock),
+        Err(error) => LockfileParse::InvalidStructure(error.to_string()),
     }
 }
 
@@ -779,11 +1226,16 @@ fn inspect_package_lock(
             println!("Lockfile version: UNKNOWN");
             return Ok(());
         }
+        LockfileParse::InvalidStructure(error) => {
+            println!("package-lock.json: INVALID STRUCTURE");
+            println!("  {error}");
+            return Ok(());
+        }
     };
 
     println!(
         "package-lock.json: FOUND (version {})",
-        lock.lockfile_version.unwrap()
+        lock.lockfile_version
     );
 
     let node_modules = project_dir.join("node_modules");
@@ -830,7 +1282,11 @@ mod tests {
     #[test]
     fn detects_invalid_requirement() {
         assert_eq!(
-            check_npm_requirement("not-a-version", "19.1.0"),
+            check_npm_requirement("^1.2.bad", "19.1.0"),
+            "INVALID REQUIREMENT"
+        );
+        assert_eq!(
+            check_npm_requirement("", "19.1.0"),
             "INVALID REQUIREMENT"
         );
     }
@@ -874,13 +1330,16 @@ mod tests {
         }
 
         fn install(&self, name: &str, version: &str) {
+            self.install_raw(
+                name,
+                &format!("{{\"name\":\"{name}\",\"version\":\"{version}\"}}"),
+            );
+        }
+
+        fn install_raw(&self, name: &str, contents: &str) {
             let dir = self.node_modules().join(name);
             fs::create_dir_all(&dir).unwrap();
-            fs::write(
-                dir.join("package.json"),
-                format!("{{\"version\":\"{version}\"}}"),
-            )
-            .unwrap();
+            fs::write(dir.join("package.json"), contents).unwrap();
         }
     }
 
@@ -896,6 +1355,25 @@ mod tests {
 
     fn package_lock(contents: &str) -> PackageLock {
         serde_json::from_str(contents).unwrap()
+    }
+
+    fn react_package() -> PackageJson {
+        package_json(r#"{ "dependencies": { "react": "^19.0.0" } }"#)
+    }
+
+    /// Build a v3 lockfile with a root `react` declaration and a lock entry
+    /// whose version is supplied by the caller.
+    fn react_lock(locked_version: &str) -> PackageLock {
+        let contents = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": { "react": "^19.0.0" } },
+                "node_modules/react": { "version": "LOCKED" }
+            }
+        }"#
+        .replace("LOCKED", locked_version);
+
+        package_lock(&contents)
     }
 
     #[test]
@@ -1109,5 +1587,398 @@ mod tests {
             );
             assert!(matches!(parse_lockfile(&contents), LockfileParse::Loaded(_)));
         }
+    }
+
+    #[test]
+    fn accepts_npm_compatible_package_names() {
+        for name in ["react", "vite", "@vitejs/plugin-react", "@types/node"] {
+            assert!(valid_dependency_name(name), "{name} should be valid");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_and_prohibited_package_names() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "react/../../evil",
+            "react.js/../evil",
+            "/package",
+            "@",
+            "@scope",
+            "@scope/",
+            "@/package",
+            "@scope/na me",
+            "react app",
+            "react\t",
+            "react#1",
+            "react@1",
+            "react%2fmeta",
+        ] {
+            assert!(!valid_dependency_name(name), "{name:?} should be invalid");
+        }
+
+        for name in ["@scope/Upper", "React"] {
+            let validation = classify_package_name(name);
+            assert!(
+                !validation.valid_for_new_packages(),
+                "{name:?} should not be valid for new packages"
+            );
+            assert!(
+                validation.valid_for_old_packages(),
+                "{name:?} should be valid for old packages"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_package_name_length_limit() {
+        assert!(classify_package_name(&"a".repeat(214)).valid_for_new_packages());
+        assert!(!classify_package_name(&"a".repeat(215)).valid_for_new_packages());
+        assert!(classify_package_name(&"a".repeat(215)).valid_for_old_packages());
+
+        let scope = "a".repeat(210);
+        let scoped = format!("@{scope}/name");
+        assert!(scoped.len() > 214);
+        assert!(!classify_package_name(&scoped).valid_for_new_packages());
+        assert!(classify_package_name(&scoped).valid_for_old_packages());
+    }
+
+    #[test]
+    fn rejects_special_characters_npm_disallows() {
+        for name in [
+            "react~1",
+            "react!1",
+            "react*1",
+            "react(1)",
+            "react)1",
+            "@scope/na~me",
+            "@scope/na(me)",
+        ] {
+            let validation = classify_package_name(name);
+            assert!(
+                !validation.valid_for_new_packages(),
+                "{name:?} should not be valid for new packages"
+            );
+            assert!(
+                validation.valid_for_old_packages(),
+                "{name:?} should be valid for old packages"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_internal_periods_and_underscores() {
+        for name in [
+            "lodash.merge",
+            "some_package",
+            "a.b_c-d",
+            "@my_scope/some.pkg",
+            "@scope/_pkg",
+            "@scope/.pkg",
+        ] {
+            assert!(valid_dependency_name(name), "{name} should be valid");
+        }
+    }
+
+    #[test]
+    fn classifies_node_core_modules_as_legacy_only() {
+        for name in ["fs", "http", "path", "crypto"] {
+            let validation = classify_package_name(name);
+            assert!(!validation.valid_for_new_packages());
+            assert!(validation.valid_for_old_packages());
+            assert_eq!(
+                validation,
+                PackageNameValidation::LegacyOnly(vec![PackageNameIssue::CoreModuleName])
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_dependency_specifications() {
+        assert_eq!(
+            classify_dependency_spec("^19.0.0"),
+            DependencySpec::SemverRange("^19.0.0".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("npm:react@^18.0.0"),
+            DependencySpec::Alias("npm:react@^18.0.0".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("workspace:*"),
+            DependencySpec::Workspace("workspace:*".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("file:../local-pkg"),
+            DependencySpec::File("file:../local-pkg".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("link:../linked-pkg"),
+            DependencySpec::Link("link:../linked-pkg".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("./local-pkg"),
+            DependencySpec::LocalPath("./local-pkg".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("git+https://github.com/user/repo.git"),
+            DependencySpec::Git("git+https://github.com/user/repo.git".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("github:user/repo"),
+            DependencySpec::Git("github:user/repo".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("user/repo"),
+            DependencySpec::Git("user/repo".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"),
+            DependencySpec::Tarball(
+                "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz".to_string()
+            )
+        );
+        assert_eq!(
+            classify_dependency_spec("latest"),
+            DependencySpec::DistTag("latest".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec(""),
+            DependencySpec::Invalid("".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("^1.2.bad"),
+            DependencySpec::Invalid("^1.2.bad".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_lockfile_missing_packages_field() {
+        assert!(matches!(
+            parse_lockfile(r#"{ "lockfileVersion": 3 }"#),
+            LockfileParse::InvalidStructure(_)
+        ));
+        assert!(matches!(
+            parse_lockfile(r#"{ "lockfileVersion": 2 }"#),
+            LockfileParse::InvalidStructure(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_structurally_invalid_lockfile_fields() {
+        assert!(matches!(
+            parse_lockfile(r#"{ "lockfileVersion": "3", "packages": {} }"#),
+            LockfileParse::InvalidStructure(_)
+        ));
+        assert!(matches!(
+            parse_lockfile(r#"{ "lockfileVersion": 3, "packages": [] }"#),
+            LockfileParse::InvalidStructure(_)
+        ));
+        assert!(matches!(
+            parse_lockfile(r#"{ "lockfileVersion": 3, "packages": { "node_modules/react": 5 } }"#),
+            LockfileParse::InvalidStructure(_)
+        ));
+        assert!(matches!(
+            parse_lockfile(r#"[1, 2, 3]"#),
+            LockfileParse::InvalidStructure(_)
+        ));
+    }
+
+    #[test]
+    fn accepts_empty_packages_object() {
+        assert!(matches!(
+            parse_lockfile(r#"{ "lockfileVersion": 3, "packages": {} }"#),
+            LockfileParse::Loaded(_)
+        ));
+    }
+
+    #[test]
+    fn reports_missing_root_package_entry() {
+        let package = react_package();
+        let lock = package_lock(
+            r#"{
+                "lockfileVersion": 3,
+                "packages": { "node_modules/react": { "version": "19.1.0" } }
+            }"#,
+        );
+
+        assert_eq!(
+            validate_root_dependencies(&package, &lock),
+            RootValidation::MissingRootEntry
+        );
+    }
+
+    #[test]
+    fn reports_missing_root_entry_for_empty_packages() {
+        let package = react_package();
+        let lock = package_lock(r#"{ "lockfileVersion": 3, "packages": {} }"#);
+
+        assert_eq!(
+            validate_root_dependencies(&package, &lock),
+            RootValidation::MissingRootEntry
+        );
+    }
+
+    #[test]
+    fn reports_declared_dependency_missing_from_lockfile_root() {
+        let package = react_package();
+        let lock = package_lock(r#"{ "lockfileVersion": 3, "packages": { "": {} } }"#);
+
+        assert_eq!(
+            validate_root_dependencies(&package, &lock),
+            RootValidation::Checked(vec![RootIssue::MissingFromLockfile {
+                group: "dependencies",
+                name: "react".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn reports_lockfile_root_dependency_absent_from_package_json() {
+        let package = package_json(r#"{}"#);
+        let lock = package_lock(
+            r#"{
+                "lockfileVersion": 3,
+                "packages": {
+                    "": { "dependencies": { "react": "^19.0.0" } }
+                }
+            }"#,
+        );
+
+        assert_eq!(
+            validate_root_dependencies(&package, &lock),
+            RootValidation::Checked(vec![RootIssue::ExistsOnlyInLockfile {
+                group: "dependencies",
+                name: "react".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn reports_malformed_installed_package_json() {
+        let project = TempProject::new();
+        project.install_raw("react", "{ this is not json");
+
+        assert_eq!(
+            installation_status(&project.node_modules(), "react", "19.1.0"),
+            "UNVERIFIED"
+        );
+    }
+
+    #[test]
+    fn reports_installed_package_name_mismatch() {
+        let project = TempProject::new();
+        project.install_raw("react", r#"{ "name": "not-react", "version": "19.1.0" }"#);
+
+        assert_eq!(
+            installation_status(&project.node_modules(), "react", "19.1.0"),
+            "NAME MISMATCH"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_dependency_specifications() {
+        for spec in [
+            "npm:",
+            "npm:bad name",
+            "npm:react@",
+            "workspace:",
+            "workspace:???",
+            "file:",
+            "link:",
+            "git+not-a-url",
+            "git+https://?",
+            "git@",
+            "https://",
+            "https:// host/path.tgz",
+        ] {
+            assert_eq!(
+                classify_dependency_spec(spec),
+                DependencySpec::Invalid(spec.to_string()),
+                "{spec:?} should be invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_non_semver_dist_tags_and_scoped_aliases() {
+        assert_eq!(
+            classify_dependency_spec("vnext"),
+            DependencySpec::DistTag("vnext".to_string())
+        );
+        assert_eq!(
+            classify_dependency_spec("npm:@scope/react@^18.0.0"),
+            DependencySpec::Alias("npm:@scope/react@^18.0.0".to_string())
+        );
+    }
+
+    #[test]
+    fn reports_missing_installed_version() {
+        let project = TempProject::new();
+        project.install_raw("react", r#"{ "name": "react" }"#);
+
+        assert_eq!(
+            installation_status(&project.node_modules(), "react", "19.1.0"),
+            "UNVERIFIED"
+        );
+    }
+
+    #[test]
+    fn reports_invalid_installed_version() {
+        let project = TempProject::new();
+        project.install("react", "banana");
+
+        assert_eq!(
+            installation_status(&project.node_modules(), "react", "19.1.0"),
+            "UNVERIFIED"
+        );
+    }
+
+    #[test]
+    fn reports_not_installed_when_node_modules_entry_is_absent() {
+        let project = TempProject::new();
+
+        assert_eq!(
+            installation_status(&project.node_modules(), "react", "19.1.0"),
+            "NOT INSTALLED"
+        );
+    }
+
+    #[test]
+    fn reports_sync_and_drift_through_locked_group() {
+        let project = TempProject::new();
+        let package = react_package();
+
+        project.install("react", "19.1.0");
+        let lock = react_lock("19.1.0");
+        let entries = validate_locked_group(
+            &package.dependencies,
+            &lock,
+            &project.node_modules(),
+        );
+        assert_eq!(
+            entries[0].status,
+            LockEntryStatus::Valid {
+                compatibility: "COMPATIBLE",
+                installation: "IN SYNC",
+            }
+        );
+
+        project.install("react", "19.0.0");
+        let lock = react_lock("19.1.0");
+        let entries = validate_locked_group(
+            &package.dependencies,
+            &lock,
+            &project.node_modules(),
+        );
+        assert_eq!(
+            entries[0].status,
+            LockEntryStatus::Valid {
+                compatibility: "COMPATIBLE",
+                installation: "DRIFT",
+            }
+        );
     }
 }
