@@ -1,0 +1,12 @@
+# Forge project configuration
+
+        [project]
+        name = "my-project"
+        version = "0.1.0"
+
+        [environment]
+        isolation = true
+
+        [runtimes]
+        # Add required language runtimes here.
+        

@@ -1,0 +1,7 @@
+[project]
+name = "my-app"
+
+[runtimes]
+node = "22"
+python = "3.13"
+rust = "stable"
