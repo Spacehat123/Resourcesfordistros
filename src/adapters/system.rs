@@ -240,6 +240,7 @@ mod tests {
             package_managers: vec![],
             system_packages: BTreeMap::new(),
             services: BTreeMap::new(),
+            build_tools: BTreeMap::new(),
         };
 
         let mut reqs = Vec::new();

@@ -39,7 +39,27 @@ pub fn compute_host_fingerprint(host: &HostProfile) -> String {
         hasher.update(format!("{status:?}").as_bytes());
         hasher.update(b";");
     }
+    hasher.update(b"|");
+    for (tool, info) in &host.build_tools {
+        hasher.update(tool.as_bytes());
+        hasher.update(b"=");
+        if let Some(path) = &info.resolved_path {
+            hasher.update(path.to_string_lossy().as_bytes());
+        }
+        hasher.update(b";");
+    }
     format!("{:x}", hasher.finalize())
+}
+
+pub fn map_build_tool_to_package(tool: &str, distro_family: &str) -> Option<&'static str> {
+    match (tool, distro_family) {
+        ("cc", "debian") => Some("build-essential"),
+        ("cc", "fedora" | "arch") => Some("gcc"),
+        ("pkg-config", "debian" | "fedora") => Some("pkg-config"),
+        ("pkg-config", "arch") => Some("pkgconf"),
+        ("make", "debian" | "fedora" | "arch") => Some("make"),
+        _ => None,
+    }
 }
 
 fn extract_node_workspace_patterns(bytes: &[u8]) -> Vec<String> {
@@ -514,6 +534,54 @@ pub fn build_environment_plan(
         }
     }
 
+    // 2b. Host build prerequisite actions (mapped per distro)
+    let mut build_tool_pkg_ids: Vec<String> = Vec::new();
+    for d in discrepancies {
+        if let Some(tool) = d.requirement_id.strip_prefix("build-tool:")
+            && d.kind == DiscrepancyKind::Missing
+            && let Some(pkg) = map_build_tool_to_package(tool, &host.os.distro_family)
+        {
+            let id = format!("install-system:{pkg}");
+            if added_ids.insert(id.clone()) {
+                let (install_cmd, remove_cmd) = match host.os.distro_family.as_str() {
+                    "debian" => (
+                        vec!["apt-get".into(), "install".into(), "-y".into(), pkg.into()],
+                        vec!["apt-get".into(), "remove".into(), "-y".into(), pkg.into()],
+                    ),
+                    "arch" => (
+                        vec!["pacman".into(), "-S".into(), "--noconfirm".into(), pkg.into()],
+                        vec!["pacman".into(), "-R".into(), "--noconfirm".into(), pkg.into()],
+                    ),
+                    "fedora" => (
+                        vec!["dnf".into(), "install".into(), "-y".into(), pkg.into()],
+                        vec!["dnf".into(), "remove".into(), "-y".into(), pkg.into()],
+                    ),
+                    _ => unreachable!("map_build_tool_to_package only maps debian, arch, fedora"),
+                };
+
+                actions.push(PlanAction {
+                    id: id.clone(),
+                    depends_on: Vec::new(),
+                    kind: ActionKind::InstallSystemPackage,
+                    target: pkg.to_string(),
+                    command: install_cmd,
+                    reason: d.message.clone(),
+                    risk_level: RiskLevel::SystemPrivileged,
+                    executes_scripts: false,
+                    compensating_action: Some(CompensatingAction {
+                        description: format!("Remove system package {pkg} (requires separate authorization)"),
+                        command: remove_cmd,
+                        requires_separate_authorization: true,
+                        risk_level: RiskLevel::SystemPrivileged,
+                        executes_scripts: false,
+                    }),
+                    verification_step: format!("verify:system:{pkg}"),
+                });
+            }
+            build_tool_pkg_ids.push(id);
+        }
+    }
+
     // 3. Service actions
     for d in discrepancies {
         if let Some(svc) = d.requirement_id.strip_prefix("service:")
@@ -661,6 +729,11 @@ pub fn build_environment_plan(
             if let Some(rt_id) = runtime_action_ids.get("rust") {
                 deps.push(rt_id.clone());
             }
+            for pkg_id in &build_tool_pkg_ids {
+                if !deps.contains(pkg_id) {
+                    deps.push(pkg_id.clone());
+                }
+            }
             actions.push(PlanAction {
                 id,
                 depends_on: deps,
@@ -691,7 +764,7 @@ pub fn build_environment_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Ecosystem, NodeLockfileReport, NodeProjectInspection, OsInfo};
+    use crate::model::{Ecosystem, NodeLockfileReport, NodeProjectInspection, OsInfo, Severity};
     use std::path::PathBuf;
 
     fn sample_host() -> HostProfile {
@@ -710,6 +783,7 @@ mod tests {
             package_managers: vec![],
             system_packages: BTreeMap::new(),
             services: BTreeMap::new(),
+            build_tools: BTreeMap::new(),
         }
     }
 
@@ -1026,5 +1100,99 @@ mod tests {
             }],
         };
         assert!(validate_plan_integrity(&plan_bad_comp, &dir).is_err());
+    }
+
+    #[test]
+    fn maps_build_tool_cc_per_distro_and_orders_before_rust_sync() {
+        assert_eq!(
+            map_build_tool_to_package("cc", "debian"),
+            Some("build-essential")
+        );
+        assert_eq!(map_build_tool_to_package("cc", "fedora"), Some("gcc"));
+        assert_eq!(map_build_tool_to_package("cc", "arch"), Some("gcc"));
+        assert_eq!(map_build_tool_to_package("cc", "alpine"), None);
+
+        let project = sample_project();
+        let mut host = sample_host();
+        host.os.distro_family = "debian".to_string();
+
+        let discrepancies = vec![
+            Discrepancy {
+                requirement_id: "build-tool:cc".to_string(),
+                severity: Severity::Error,
+                kind: DiscrepancyKind::Missing,
+                message: "cc missing".to_string(),
+                evidence: vec![],
+            },
+            Discrepancy {
+                requirement_id: "rust:lockfile".to_string(),
+                severity: Severity::Warning,
+                kind: DiscrepancyKind::Missing,
+                message: "Cargo.lock missing".to_string(),
+                evidence: vec![],
+            },
+        ];
+
+        let plan = build_environment_plan(&project, &host, &[], &discrepancies).unwrap();
+        let ids: Vec<&str> = plan.actions.iter().map(|a| a.id.as_str()).collect();
+        let pkg_pos = ids
+            .iter()
+            .position(|&id| id == "install-system:build-essential")
+            .expect("should emit install-system:build-essential");
+        let rust_pos = ids
+            .iter()
+            .position(|&id| id == "sync-lockfile:rust")
+            .expect("should emit sync-lockfile:rust");
+        assert!(pkg_pos < rust_pos);
+        assert!(plan.actions[rust_pos]
+            .depends_on
+            .contains(&"install-system:build-essential".to_string()));
+    }
+
+    #[test]
+    fn skips_build_tool_install_when_cc_is_present() {
+        let project = sample_project();
+        let mut host = sample_host();
+        host.build_tools.insert(
+            "cc".to_string(),
+            crate::model::BuildToolInfo {
+                command: "cc".to_string(),
+                resolved_path: Some(PathBuf::from("/usr/bin/cc")),
+                version: Some("cc 13.2.0".to_string()),
+            },
+        );
+
+        let plan = build_environment_plan(&project, &host, &[], &[]).unwrap();
+        assert!(!plan
+            .actions
+            .iter()
+            .any(|a| a.kind == ActionKind::InstallSystemPackage));
+    }
+
+    #[test]
+    fn host_fingerprint_changes_when_cc_availability_changes() {
+        let mut host_missing = sample_host();
+        host_missing.build_tools.insert(
+            "cc".to_string(),
+            crate::model::BuildToolInfo {
+                command: "cc".to_string(),
+                resolved_path: None,
+                version: None,
+            },
+        );
+        let fp_missing = compute_host_fingerprint(&host_missing);
+
+        let mut host_present = sample_host();
+        host_present.build_tools.insert(
+            "cc".to_string(),
+            crate::model::BuildToolInfo {
+                command: "cc".to_string(),
+                resolved_path: Some(PathBuf::from("/usr/bin/cc")),
+                version: Some("cc 13.2.0".to_string()),
+            },
+        );
+        let fp_present = compute_host_fingerprint(&host_present);
+
+        assert_ne!(fp_missing, fp_present);
     }
 }

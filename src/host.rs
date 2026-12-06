@@ -588,6 +588,7 @@ pub fn inspect_host(probe: &dyn HostProbe, runner: &dyn CommandRunner) -> HostPr
     }
 
     let package_managers = detect_package_managers(probe, &path_entries);
+    let build_tools = detect_build_tools(probe, runner, &path_entries);
 
     HostProfile {
         os,
@@ -596,7 +597,45 @@ pub fn inspect_host(probe: &dyn HostProbe, runner: &dyn CommandRunner) -> HostPr
         package_managers,
         system_packages: BTreeMap::new(),
         services: BTreeMap::new(),
+        build_tools,
     }
+}
+
+fn detect_build_tools(
+    probe: &dyn HostProbe,
+    runner: &dyn CommandRunner,
+    path_entries: &[PathBuf],
+) -> BTreeMap<String, crate::model::BuildToolInfo> {
+    let mut build_tools = BTreeMap::new();
+    for command in ["cc", "make", "pkg-config"] {
+        let resolved_path = resolve_command_on_path(probe, path_entries, command);
+        let version = resolved_path.as_ref().and_then(|path| {
+            let cmd = path.to_string_lossy();
+            runner
+                .run(&cmd, &["--version"])
+                .filter(|out| out.success)
+                .and_then(|out| {
+                    let raw = if out.stdout.trim().is_empty() {
+                        out.stderr
+                    } else {
+                        out.stdout
+                    };
+                    raw.lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .map(ToString::to_string)
+                })
+        });
+        build_tools.insert(
+            command.to_string(),
+            crate::model::BuildToolInfo {
+                command: command.to_string(),
+                resolved_path,
+                version,
+            },
+        );
+    }
+    build_tools
 }
 
 #[cfg(test)]
@@ -901,5 +940,42 @@ ID_LIKE=debian
             check_systemd_service("docker", &runner),
             ServiceStatus::Active
         );
+    }
+
+    #[test]
+    fn inspect_host_records_present_and_missing_build_tools() {
+        let mut probe_with_cc = MockHostProbe::new();
+        probe_with_cc
+            .env
+            .insert("PATH".to_string(), "/usr/bin".to_string());
+        probe_with_cc
+            .executables
+            .insert(PathBuf::from("/usr/bin/cc"));
+
+        let mut runner = MockCommandRunner::new();
+        runner.set("/usr/bin/cc", &["--version"], "cc (Ubuntu 13.2.0) 13.2.0\n");
+
+        let host_with_cc = inspect_host(&probe_with_cc, &runner);
+        let cc_info = host_with_cc
+            .build_tools
+            .get("cc")
+            .expect("cc entry should be present");
+        assert_eq!(cc_info.resolved_path, Some(PathBuf::from("/usr/bin/cc")));
+        assert_eq!(
+            cc_info.version.as_deref(),
+            Some("cc (Ubuntu 13.2.0) 13.2.0")
+        );
+
+        let mut probe_without_cc = MockHostProbe::new();
+        probe_without_cc
+            .env
+            .insert("PATH".to_string(), "/usr/bin".to_string());
+        let host_without_cc = inspect_host(&probe_without_cc, &MockCommandRunner::new());
+        let cc_missing = host_without_cc
+            .build_tools
+            .get("cc")
+            .expect("cc entry should be present even when missing");
+        assert_eq!(cc_missing.resolved_path, None);
+        assert_eq!(cc_missing.version, None);
     }
 }

@@ -542,6 +542,21 @@ pub fn format_human_report(report: &InspectionReport, verbose: bool) -> String {
         );
     }
 
+    if !report.host.build_tools.is_empty() {
+        let _ = writeln!(out, "\nHOST BUILD PREREQUISITES");
+        for (tool, info) in &report.host.build_tools {
+            match &info.resolved_path {
+                Some(path) => {
+                    let ver = info.version.as_deref().unwrap_or("unknown version");
+                    let _ = writeln!(out, "  {tool}: FOUND ({}, {ver})", path.display());
+                }
+                None => {
+                    let _ = writeln!(out, "  {tool}: MISSING");
+                }
+            }
+        }
+    }
+
     if let Some(plan) = &report.plan
         && !plan.actions.is_empty()
     {

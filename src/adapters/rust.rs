@@ -229,6 +229,13 @@ pub fn collect_rust_requirements_and_discrepancies(
         .or_else(|| rust.rust_version.clone())
         .or_else(|| config.runtimes.rust.clone());
 
+    requirements.push(Requirement {
+        id: "build-tool:cc".to_string(),
+        ecosystem: Ecosystem::System,
+        constraint: "C compiler/linker on PATH".to_string(),
+        origin: "Cargo.toml (Rust build prerequisite)".to_string(),
+    });
+
     if let Some(channel) = &rust.toolchain_channel {
         requirements.push(Requirement {
             id: "runtime:rust".to_string(),

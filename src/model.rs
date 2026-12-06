@@ -161,6 +161,13 @@ pub enum ServiceStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildToolInfo {
+    pub command: String,
+    pub resolved_path: Option<PathBuf>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
     pub os: OsInfo,
     pub path_entries: Vec<PathBuf>,
@@ -170,6 +177,8 @@ pub struct HostProfile {
     pub system_packages: BTreeMap<String, SystemPackageStatus>,
     #[serde(default)]
     pub services: BTreeMap<String, ServiceStatus>,
+    #[serde(default)]
+    pub build_tools: BTreeMap<String, BuildToolInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

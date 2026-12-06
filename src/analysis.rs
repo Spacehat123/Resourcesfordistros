@@ -519,6 +519,40 @@ pub fn inspect_project(
         collect_node_discrepancies(node, &mut discrepancies);
     }
 
+    for req in &requirements {
+        if let Some(tool) = req.id.strip_prefix("build-tool:") {
+            let found = host
+                .build_tools
+                .get(tool)
+                .and_then(|info| info.resolved_path.as_ref())
+                .is_some();
+            if !found {
+                let message = if tool == "cc" {
+                    "Build prerequisite 'cc' (C compiler/linker) not found on PATH; required to compile Rust crates".to_string()
+                } else {
+                    format!(
+                        "Build prerequisite '{tool}' not found on PATH ({})",
+                        req.constraint
+                    )
+                };
+                discrepancies.push(Discrepancy {
+                    requirement_id: req.id.clone(),
+                    severity: Severity::Error,
+                    kind: DiscrepancyKind::Missing,
+                    message,
+                    evidence: vec![Evidence {
+                        source: format!("PATH:{tool}"),
+                        observed_value: Some(format!(
+                            "searched {} PATH entries",
+                            host.path_entries.len()
+                        )),
+                        confidence: Confidence::Verified,
+                    }],
+                });
+            }
+        }
+    }
+
     let project = ProjectProfile {
         name: config.project.name,
         root: project_dir.to_path_buf(),
@@ -762,5 +796,37 @@ mod tests {
         assert!(report.project.ecosystems.contains(&Ecosystem::Python));
         assert!(report.project.ecosystems.contains(&Ecosystem::System));
         assert!(report.runtime_checks.iter().all(|r| r.status == "COMPATIBLE"));
+    }
+
+    #[test]
+    fn detects_missing_cc_build_prerequisite_on_rust_project() {
+        let dir = TempDir::new();
+        let config_path = dir.path.join("forge.toml");
+        fs::write(&config_path, "[project]\nname = \"rust-app\"\n").unwrap();
+        fs::write(
+            dir.path.join("Cargo.toml"),
+            "[package]\nname = \"rust-app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let mut probe = MockHostProbe::new();
+        probe.files.insert(
+            PathBuf::from("/etc/os-release"),
+            "ID=ubuntu\nID_LIKE=debian\nNAME=\"Ubuntu\"\n".to_string(),
+        );
+        probe.env.insert("PATH".to_string(), "/usr/bin".to_string());
+        probe.executables.insert(PathBuf::from("/usr/bin/rustc"));
+
+        let mut runner = MockCommandRunner::new();
+        runner.set("/usr/bin/rustc", &["--version"], "rustc 1.85.0\n");
+
+        let report = inspect_project(&config_path, &probe, &runner).unwrap();
+        let cc_disc = report
+            .discrepancies
+            .iter()
+            .find(|d| d.requirement_id == "build-tool:cc")
+            .expect("should report missing build-tool:cc discrepancy");
+        assert_eq!(cc_disc.severity, Severity::Error);
+        assert_eq!(cc_disc.kind, DiscrepancyKind::Missing);
     }
 }
