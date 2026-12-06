@@ -10,6 +10,9 @@ pub fn snapshot_path(project_dir: &Path) -> PathBuf {
     project_dir.join(".forge").join("state.json")
 }
 
+/// Computes a SHA-256 integrity digest over snapshot metadata.
+/// Note: This detects accidental corruption only, not adversarial tampering,
+/// since `.forge/state.json` is stored locally without an external MAC/signature.
 fn compute_integrity(
     project_name: &str,
     host_fingerprint: &str,

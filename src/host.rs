@@ -496,11 +496,24 @@ fn detect_package_managers(
     found
 }
 
+pub fn is_valid_system_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'@' | b'-')
+        })
+}
+
 pub fn check_system_package(
     distro_family: &str,
     package: &str,
     runner: &dyn CommandRunner,
 ) -> SystemPackageStatus {
+    if !is_valid_system_identifier(package) {
+        return SystemPackageStatus::Unverified;
+    }
     match distro_family {
         "debian" => match runner.run("dpkg-query", &["-W", "-f=${Status}\\t${Version}", package]) {
             Some(out) if out.success && out.stdout.contains("install ok installed") => {
@@ -540,6 +553,9 @@ pub fn check_system_package(
 }
 
 pub fn check_systemd_service(service: &str, runner: &dyn CommandRunner) -> ServiceStatus {
+    if !is_valid_system_identifier(service) {
+        return ServiceStatus::Unverified;
+    }
     match runner.run("systemctl", &["is-active", service]) {
         Some(out) if out.success && out.stdout.trim() == "active" => ServiceStatus::Active,
         Some(_) => ServiceStatus::Inactive,
@@ -565,6 +581,7 @@ pub fn inspect_host(probe: &dyn HostProbe, runner: &dyn CommandRunner) -> HostPr
         ("Node.js", "node"),
         ("Python", "python3"),
         ("Rust", "rustc"),
+        ("Yarn", "yarn"),
     ] {
         let detected = detect_runtime_with(probe, runner, &path_entries, name, command);
         runtimes.insert(command.to_string(), detected);

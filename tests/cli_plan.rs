@@ -159,3 +159,60 @@ fn cli_apply_dry_run_and_status_lifecycle() {
     assert!(exec_parsed.preflight_ok);
     assert!(!exec_parsed.records.is_empty());
 }
+
+#[test]
+fn cli_apply_skips_snapshot_on_skipped_actions_and_surfaces_write_errors() {
+    let tmp = TempProjectDir::new();
+    let app_dir = tmp.path.join("snap-app");
+
+    let init_out = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["init", app_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    // 1. Mutate forge.toml to require a missing runtime; apply without --yes -> action is Skipped.
+    //    Snapshot (.forge/state.json) MUST NOT be created.
+    fs::write(
+        app_dir.join("forge.toml"),
+        "[project]\nname = \"snap-app\"\n\n[runtimes]\nnode = \"99.0.0\"\n",
+    )
+    .unwrap();
+
+    let apply_skipped = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args([
+            "--project",
+            app_dir.to_str().unwrap(),
+            "--format",
+            "json",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(apply_skipped.status.success());
+    let exec_skipped: ExecutionReport = serde_json::from_slice(&apply_skipped.stdout).unwrap();
+    assert!(exec_skipped.preflight_ok);
+    assert!(!exec_skipped.records.is_empty());
+    assert!(!app_dir.join(".forge").join("state.json").exists());
+
+    // 2. Restore clean forge.toml (no actions needed), but place a regular file at .forge
+    //    so save_snapshot fails -> forge apply must surface the error and exit non-zero.
+    fs::write(
+        app_dir.join("forge.toml"),
+        "[project]\nname = \"snap-app\"\n",
+    )
+    .unwrap();
+    fs::write(app_dir.join(".forge"), "not a directory").unwrap();
+
+    let apply_err = Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args([
+            "--project",
+            app_dir.to_str().unwrap(),
+            "--format",
+            "json",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(!apply_err.status.success());
+}

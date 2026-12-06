@@ -318,6 +318,8 @@ pub struct CompensatingAction {
     pub description: String,
     pub command: Vec<String>,
     pub requires_separate_authorization: bool,
+    pub risk_level: RiskLevel,
+    pub executes_scripts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

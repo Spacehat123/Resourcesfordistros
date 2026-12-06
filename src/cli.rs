@@ -126,11 +126,6 @@ pub fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &escalator,
             );
 
-            if !dry_run && exec_report.preflight_ok {
-                let post_report = inspect_project(&config_path, &probe, &runner)?;
-                let _ = save_snapshot(&report.project.root, &post_report);
-            }
-
             match cli.format {
                 OutputFormat::Human => print!("{}", format_execution_report(&exec_report)),
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&exec_report)?),
@@ -143,6 +138,16 @@ pub fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     .any(|r| r.outcome == ActionOutcome::Failed)
             {
                 return Err("forge apply did not complete cleanly".into());
+            }
+
+            let all_succeeded = exec_report
+                .records
+                .iter()
+                .all(|r| r.outcome == ActionOutcome::Succeeded);
+
+            if !dry_run && exec_report.preflight_ok && all_succeeded {
+                let post_report = inspect_project(&config_path, &probe, &runner)?;
+                save_snapshot(&report.project.root, &post_report)?;
             }
 
             Ok(())

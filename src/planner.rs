@@ -1,3 +1,4 @@
+use crate::host::is_valid_system_identifier;
 use crate::model::{
     ActionKind, CompensatingAction, Discrepancy, DiscrepancyKind, EnvironmentPlan, HostProfile,
     PlanAction, ProjectProfile, RiskLevel, RuntimeCheck,
@@ -5,13 +6,18 @@ use crate::model::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn compute_host_fingerprint(host: &HostProfile) -> String {
     let mut hasher = Sha256::new();
     hasher.update(host.os.distro_family.as_bytes());
     hasher.update(b"|");
     hasher.update(host.os.arch.as_bytes());
+    hasher.update(b"|");
+    for p in &host.path_entries {
+        hasher.update(p.to_string_lossy().as_bytes());
+        hasher.update(b":");
+    }
     hasher.update(b"|");
     for (cmd, rt) in &host.runtimes {
         hasher.update(cmd.as_bytes());
@@ -21,11 +27,179 @@ pub fn compute_host_fingerprint(host: &HostProfile) -> String {
         }
         hasher.update(b";");
     }
+    hasher.update(b"|");
     for (pkg, status) in &host.system_packages {
         hasher.update(pkg.as_bytes());
         hasher.update(format!("{status:?}").as_bytes());
+        hasher.update(b";");
+    }
+    hasher.update(b"|");
+    for (svc, status) in &host.services {
+        hasher.update(svc.as_bytes());
+        hasher.update(format!("{status:?}").as_bytes());
+        hasher.update(b";");
     }
     format!("{:x}", hasher.finalize())
+}
+
+fn extract_node_workspace_patterns(bytes: &[u8]) -> Vec<String> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(ws) = val.get("workspaces") else {
+        return Vec::new();
+    };
+    let arr = if let Some(a) = ws.as_array() {
+        Some(a)
+    } else {
+        ws.get("packages").and_then(|p| p.as_array())
+    };
+    arr.map(|items| {
+        items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn extract_cargo_workspace_patterns(bytes: &[u8]) -> Vec<String> {
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(raw) else {
+        return Vec::new();
+    };
+    val.get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(|m| m.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn glob_segment_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = text;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if !rest.starts_with(part) {
+                return false;
+            }
+            rest = &rest[part.len()..];
+        } else if idx == parts.len() - 1 && !pattern.ends_with('*') {
+            return rest.ends_with(part);
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn glob_path_match(pattern_segs: &[&str], path_segs: &[&str]) -> bool {
+    match (pattern_segs.first(), path_segs.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            glob_path_match(&pattern_segs[1..], path_segs)
+                || (!path_segs.is_empty() && glob_path_match(pattern_segs, &path_segs[1..]))
+        }
+        (Some(p), Some(s)) => glob_segment_match(p, s) && glob_path_match(&pattern_segs[1..], &path_segs[1..]),
+        _ => false,
+    }
+}
+
+fn collect_dirs_bounded(
+    base: &Path,
+    current: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if matches!(name, "node_modules" | "target" | ".git") {
+            continue;
+        }
+        if let Ok(rel) = path.strip_prefix(base) {
+            out.push(rel.to_path_buf());
+        }
+        if depth < max_depth {
+            collect_dirs_bounded(base, &path, depth + 1, max_depth, out);
+        }
+    }
+}
+
+fn resolve_workspace_manifests(
+    project_dir: &Path,
+    patterns: &[String],
+    manifest_name: &str,
+) -> BTreeSet<PathBuf> {
+    let mut results = BTreeSet::new();
+    let mut candidate_dirs: Option<Vec<PathBuf>> = None;
+
+    for raw_pat in patterns {
+        let pat = raw_pat
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        if pat.is_empty() || pat.starts_with('/') || pat.starts_with('!') || pat.contains("..") {
+            continue;
+        }
+        if !pat.contains('*') {
+            let rel = PathBuf::from(pat).join(manifest_name);
+            if project_dir.join(&rel).is_file() {
+                results.insert(rel);
+            }
+            continue;
+        }
+
+        let dirs = candidate_dirs.get_or_insert_with(|| {
+            let mut d = Vec::new();
+            collect_dirs_bounded(project_dir, project_dir, 1, 4, &mut d);
+            d
+        });
+
+        let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        for rel_dir in dirs.iter() {
+            let rel_str = rel_dir.to_string_lossy();
+            let dir_segs: Vec<&str> = rel_str.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+            if glob_path_match(&pat_segs, &dir_segs) {
+                let rel_manifest = rel_dir.join(manifest_name);
+                if project_dir.join(&rel_manifest).is_file() {
+                    results.insert(rel_manifest);
+                }
+            }
+        }
+    }
+
+    results
 }
 
 pub fn compute_manifest_hash(project_dir: &Path) -> String {
@@ -35,6 +209,7 @@ pub fn compute_manifest_hash(project_dir: &Path) -> String {
         "package-lock.json",
         "pnpm-lock.yaml",
         "yarn.lock",
+        ".yarnrc.yml",
         ".nvmrc",
         ".node-version",
         "Cargo.toml",
@@ -50,17 +225,46 @@ pub fn compute_manifest_hash(project_dir: &Path) -> String {
         "compose.yaml",
     ];
     let mut hasher = Sha256::new();
+    let mut node_ws_patterns = Vec::new();
+    let mut cargo_ws_patterns = Vec::new();
+
     for rel in files {
         let p = project_dir.join(rel);
         if p.is_file()
             && let Ok(bytes) = fs::read(&p)
         {
+            if rel == "package.json" {
+                node_ws_patterns = extract_node_workspace_patterns(&bytes);
+            } else if rel == "Cargo.toml" {
+                cargo_ws_patterns = extract_cargo_workspace_patterns(&bytes);
+            }
             hasher.update(rel.as_bytes());
             hasher.update(b":");
             hasher.update(&bytes);
             hasher.update(b"\n");
         }
     }
+
+    for rel in resolve_workspace_manifests(project_dir, &node_ws_patterns, "package.json") {
+        let p = project_dir.join(&rel);
+        if let Ok(bytes) = fs::read(&p) {
+            hasher.update(rel.to_string_lossy().as_bytes());
+            hasher.update(b":");
+            hasher.update(&bytes);
+            hasher.update(b"\n");
+        }
+    }
+
+    for rel in resolve_workspace_manifests(project_dir, &cargo_ws_patterns, "Cargo.toml") {
+        let p = project_dir.join(&rel);
+        if let Ok(bytes) = fs::read(&p) {
+            hasher.update(rel.to_string_lossy().as_bytes());
+            hasher.update(b":");
+            hasher.update(&bytes);
+            hasher.update(b"\n");
+        }
+    }
+
     format!("{:x}", hasher.finalize())
 }
 
@@ -78,11 +282,21 @@ pub fn topological_sort_actions(actions: Vec<PlanAction>) -> Result<Vec<PlanActi
 
     for (id, action) in &by_id {
         let mut deg = 0usize;
+        let mut seen_deps: BTreeSet<&str> = BTreeSet::new();
         for dep in &action.depends_on {
-            if by_id.contains_key(dep) {
-                deg += 1;
-                dependents.entry(dep.clone()).or_default().push(id.clone());
+            if dep == id {
+                return Err(format!("Self-dependency detected on action '{id}'"));
             }
+            if !seen_deps.insert(dep.as_str()) {
+                return Err(format!("Duplicate dependency '{dep}' in action '{id}'"));
+            }
+            if !by_id.contains_key(dep) {
+                return Err(format!(
+                    "Unknown dependency '{dep}' referenced by action '{id}'"
+                ));
+            }
+            deg += 1;
+            dependents.entry(dep.clone()).or_default().push(id.clone());
         }
         in_degree.insert(id.clone(), deg);
     }
@@ -114,6 +328,75 @@ pub fn topological_sort_actions(actions: Vec<PlanAction>) -> Result<Vec<PlanActi
     }
 
     Ok(ordered)
+}
+
+pub fn validate_plan_integrity(plan: &EnvironmentPlan, project_dir: &Path) -> Result<(), String> {
+    let plan_root =
+        fs::canonicalize(&plan.project_root).unwrap_or_else(|_| plan.project_root.clone());
+    let exec_root = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    if plan_root != exec_root {
+        return Err(format!(
+            "Plan project_root '{}' does not match target project_dir '{}'",
+            plan_root.display(),
+            exec_root.display()
+        ));
+    }
+
+    topological_sort_actions(plan.actions.clone())?;
+
+    let mut seen_ids = BTreeSet::new();
+    for action in &plan.actions {
+        for dep in &action.depends_on {
+            if !seen_ids.contains(dep.as_str()) {
+                return Err(format!(
+                    "Action '{}' appears before its dependency '{}'",
+                    action.id, dep
+                ));
+            }
+        }
+        if action.command.is_empty() || action.command[0].trim().is_empty() {
+            return Err(format!("Action '{}' has an empty command", action.id));
+        }
+        if let Some(comp) = &action.compensating_action
+            && (comp.command.is_empty() || comp.command[0].trim().is_empty())
+        {
+            return Err(format!(
+                "Action '{}' has a compensating_action with an empty command",
+                action.id
+            ));
+        }
+        if matches!(
+            action.kind,
+            ActionKind::InstallSystemPackage | ActionKind::StartService
+        ) && !is_valid_system_identifier(&action.target)
+        {
+            return Err(format!(
+                "Action '{}' has invalid system identifier '{}'",
+                action.id, action.target
+            ));
+        }
+        seen_ids.insert(action.id.as_str());
+    }
+
+    Ok(())
+}
+
+fn detect_yarn_major_version(host: &HostProfile, project_dir: &Path) -> Option<u32> {
+    if project_dir.join(".yarnrc.yml").is_file() {
+        return Some(2);
+    }
+    let rt = host.runtimes.get("yarn")?;
+    let ver_str = rt
+        .active
+        .as_ref()
+        .and_then(|a| a.version.as_deref())
+        .or(rt.raw_version_output.as_deref())?;
+    let start = ver_str.find(|c: char| c.is_ascii_digit())?;
+    let major_str: String = ver_str[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    major_str.parse::<u32>().ok()
 }
 
 pub fn build_environment_plan(
@@ -185,6 +468,9 @@ pub fn build_environment_plan(
         if let Some(pkg) = d.requirement_id.strip_prefix("system:")
             && d.kind == DiscrepancyKind::Missing
         {
+            if !is_valid_system_identifier(pkg) {
+                return Err(format!("Invalid system package identifier: '{pkg}'"));
+            }
             let id = format!("install-system:{pkg}");
             if added_ids.insert(id.clone()) {
                 let (install_cmd, remove_cmd) = match host.os.distro_family.as_str() {
@@ -219,6 +505,8 @@ pub fn build_environment_plan(
                         description: format!("Remove system package {pkg} (requires separate authorization)"),
                         command: remove_cmd,
                         requires_separate_authorization: true,
+                        risk_level: RiskLevel::SystemPrivileged,
+                        executes_scripts: false,
                     }),
                     verification_step: format!("verify:system:{pkg}"),
                 });
@@ -231,6 +519,9 @@ pub fn build_environment_plan(
         if let Some(svc) = d.requirement_id.strip_prefix("service:")
             && d.kind == DiscrepancyKind::Missing
         {
+            if !is_valid_system_identifier(svc) {
+                return Err(format!("Invalid system service identifier: '{svc}'"));
+            }
             let id = format!("start-service:{svc}");
             if added_ids.insert(id.clone()) {
                 let mut deps = Vec::new();
@@ -251,6 +542,8 @@ pub fn build_environment_plan(
                         description: format!("Stop service {svc} (requires separate authorization)"),
                         command: vec!["systemctl".into(), "stop".into(), svc.into()],
                         requires_separate_authorization: true,
+                        risk_level: RiskLevel::SystemPrivileged,
+                        executes_scripts: false,
                     }),
                     verification_step: format!("verify:service:{svc}"),
                 });
@@ -273,10 +566,42 @@ pub fn build_environment_plan(
             if let Some(rt_id) = runtime_action_ids.get("node") {
                 deps.push(rt_id.clone());
             }
-            let cmd = match node.package_manager.as_str() {
-                "pnpm" => vec!["pnpm".into(), "install".into(), "--frozen-lockfile".into(), "--ignore-scripts".into()],
-                "yarn" => vec!["yarn".into(), "install".into(), "--immutable".into()],
-                _ => vec!["npm".into(), "ci".into(), "--ignore-scripts".into()],
+            let (cmd, risk_level, executes_scripts) = match node.package_manager.as_str() {
+                "pnpm" => (
+                    vec![
+                        "pnpm".into(),
+                        "install".into(),
+                        "--frozen-lockfile".into(),
+                        "--ignore-scripts".into(),
+                    ],
+                    RiskLevel::ProjectWrite,
+                    false,
+                ),
+                "yarn" => {
+                    if detect_yarn_major_version(host, &project.root) == Some(1) {
+                        (
+                            vec![
+                                "yarn".into(),
+                                "install".into(),
+                                "--frozen-lockfile".into(),
+                                "--ignore-scripts".into(),
+                            ],
+                            RiskLevel::ProjectWrite,
+                            false,
+                        )
+                    } else {
+                        (
+                            vec!["yarn".into(), "install".into(), "--immutable".into()],
+                            RiskLevel::UntrustedScriptExecution,
+                            true,
+                        )
+                    }
+                }
+                _ => (
+                    vec!["npm".into(), "ci".into(), "--ignore-scripts".into()],
+                    RiskLevel::ProjectWrite,
+                    false,
+                ),
             };
             actions.push(PlanAction {
                 id,
@@ -285,12 +610,14 @@ pub fn build_environment_plan(
                 target: format!("{} dependencies", node.package_manager),
                 command: cmd,
                 reason: "Node dependencies or lockfile state drifted from manifest".to_string(),
-                risk_level: RiskLevel::ProjectWrite,
-                executes_scripts: false,
+                risk_level,
+                executes_scripts,
                 compensating_action: Some(CompensatingAction {
                     description: "Partial node_modules state can be re-synced from lockfile".to_string(),
                     command: vec!["npm".into(), "ci".into(), "--ignore-scripts".into()],
                     requires_separate_authorization: false,
+                    risk_level: RiskLevel::ProjectWrite,
+                    executes_scripts: false,
                 }),
                 verification_step: "verify:deps:node".to_string(),
             });
@@ -475,5 +802,229 @@ mod tests {
             ..a.clone()
         };
         assert!(topological_sort_actions(vec![a, b]).is_err());
+    }
+
+    fn make_action(id: &str, depends_on: Vec<&str>) -> PlanAction {
+        PlanAction {
+            id: id.into(),
+            depends_on: depends_on.into_iter().map(str::to_string).collect(),
+            kind: ActionKind::WriteConfig,
+            target: id.into(),
+            command: vec!["true".into()],
+            reason: String::new(),
+            risk_level: RiskLevel::ProjectWrite,
+            executes_scripts: false,
+            compensating_action: None,
+            verification_step: String::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_duplicate_and_self_dependencies() {
+        let unknown = make_action("a", vec!["missing"]);
+        assert!(topological_sort_actions(vec![unknown]).is_err());
+
+        let a = make_action("a", vec![]);
+        let dup = make_action("b", vec!["a", "a"]);
+        assert!(topological_sort_actions(vec![a, dup]).is_err());
+
+        let self_dep = make_action("a", vec!["a"]);
+        assert!(topological_sort_actions(vec![self_dep]).is_err());
+    }
+
+    #[test]
+    fn yarn_v1_vs_berry_and_unknown_script_classification() {
+        use crate::model::{DetectedRuntime, RuntimeCandidate, RuntimeManager};
+
+        let mut proj = sample_project();
+        proj.node.as_mut().unwrap().package_manager = "yarn".into();
+        let discs = vec![Discrepancy {
+            requirement_id: "npm:react".into(),
+            severity: crate::model::Severity::Warning,
+            kind: DiscrepancyKind::InstalledDrift,
+            message: "not installed".into(),
+            evidence: vec![],
+        }];
+
+        // 1. Unknown yarn version -> UntrustedScriptExecution + executes_scripts: true
+        let plan_unknown = build_environment_plan(&proj, &sample_host(), &[], &discs).unwrap();
+        assert!(plan_unknown.actions[0].executes_scripts);
+        assert_eq!(
+            plan_unknown.actions[0].risk_level,
+            RiskLevel::UntrustedScriptExecution
+        );
+
+        // 2. Yarn v1 -> --frozen-lockfile --ignore-scripts, executes_scripts: false
+        let mut host_v1 = sample_host();
+        host_v1.runtimes.insert(
+            "yarn".into(),
+            DetectedRuntime {
+                name: "Yarn".into(),
+                command: "yarn".into(),
+                active: Some(RuntimeCandidate {
+                    path: PathBuf::from("/usr/bin/yarn"),
+                    resolved_path: None,
+                    version: Some("1.22.19".into()),
+                    manager: RuntimeManager::System,
+                    is_shim: false,
+                    active: true,
+                }),
+                candidates: vec![],
+                shadowed: false,
+                raw_version_output: Some("1.22.19".into()),
+            },
+        );
+        let plan_v1 = build_environment_plan(&proj, &host_v1, &[], &discs).unwrap();
+        assert!(!plan_v1.actions[0].executes_scripts);
+        assert_eq!(plan_v1.actions[0].risk_level, RiskLevel::ProjectWrite);
+        assert_eq!(
+            plan_v1.actions[0].command,
+            vec!["yarn", "install", "--frozen-lockfile", "--ignore-scripts"]
+        );
+
+        // 3. Yarn Berry (4.x) -> UntrustedScriptExecution + executes_scripts: true
+        let mut host_berry = sample_host();
+        host_berry.runtimes.insert(
+            "yarn".into(),
+            DetectedRuntime {
+                name: "Yarn".into(),
+                command: "yarn".into(),
+                active: None,
+                candidates: vec![],
+                shadowed: false,
+                raw_version_output: Some("4.1.0".into()),
+            },
+        );
+        let plan_berry = build_environment_plan(&proj, &host_berry, &[], &discs).unwrap();
+        assert!(plan_berry.actions[0].executes_scripts);
+        assert_eq!(
+            plan_berry.actions[0].risk_level,
+            RiskLevel::UntrustedScriptExecution
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_system_and_service_identifiers_in_plan() {
+        for bad in ["--option", "pkg;rm", "foo/bar", "bad name", "", ".", ".."] {
+            let pkg_disc = vec![Discrepancy {
+                requirement_id: format!("system:{bad}"),
+                severity: crate::model::Severity::Error,
+                kind: DiscrepancyKind::Missing,
+                message: "missing".into(),
+                evidence: vec![],
+            }];
+            assert!(
+                build_environment_plan(&sample_project(), &sample_host(), &[], &pkg_disc).is_err(),
+                "expected system package '{bad}' to be rejected"
+            );
+
+            let svc_disc = vec![Discrepancy {
+                requirement_id: format!("service:{bad}"),
+                severity: crate::model::Severity::Error,
+                kind: DiscrepancyKind::Missing,
+                message: "inactive".into(),
+                evidence: vec![],
+            }];
+            assert!(
+                build_environment_plan(&sample_project(), &sample_host(), &[], &svc_disc).is_err(),
+                "expected service '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn host_fingerprint_tracks_path_and_services() {
+        use crate::model::ServiceStatus;
+
+        let base = sample_host();
+        let fp_base = compute_host_fingerprint(&base);
+
+        let mut with_path = base.clone();
+        with_path.path_entries.push(PathBuf::from("/usr/local/bin"));
+        assert_ne!(fp_base, compute_host_fingerprint(&with_path));
+
+        let mut with_svc = base;
+        with_svc
+            .services
+            .insert("postgresql".into(), ServiceStatus::Active);
+        assert_ne!(fp_base, compute_host_fingerprint(&with_svc));
+    }
+
+    #[test]
+    fn manifest_hash_tracks_workspace_members() {
+        let dir = std::env::temp_dir().join(format!("forge-ws-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("packages/web")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","workspaces":["./packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("packages/web/package.json"),
+            r#"{"name":"web","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let h1 = compute_manifest_hash(&dir);
+        fs::write(
+            dir.join("packages/web/package.json"),
+            r#"{"name":"web","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        let h2 = compute_manifest_hash(&dir);
+        assert_ne!(h1, h2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_plan_integrity_rejects_empty_commands() {
+        let dir = PathBuf::from("/tmp/nonexistent-plan-integrity");
+        let plan = EnvironmentPlan {
+            plan_id: "p1".into(),
+            project_root: dir.clone(),
+            host_fingerprint: "h".into(),
+            manifest_hash: "m".into(),
+            actions: vec![PlanAction {
+                id: "a1".into(),
+                depends_on: vec![],
+                kind: ActionKind::InstallDependencies,
+                target: "node".into(),
+                command: vec![],
+                reason: "test".into(),
+                risk_level: RiskLevel::ProjectWrite,
+                executes_scripts: false,
+                compensating_action: None,
+                verification_step: "verify:deps:node".into(),
+            }],
+        };
+        assert!(validate_plan_integrity(&plan, &dir).is_err());
+
+        let plan_bad_comp = EnvironmentPlan {
+            plan_id: "p2".into(),
+            project_root: dir.clone(),
+            host_fingerprint: "h".into(),
+            manifest_hash: "m".into(),
+            actions: vec![PlanAction {
+                id: "a1".into(),
+                depends_on: vec![],
+                kind: ActionKind::InstallDependencies,
+                target: "node".into(),
+                command: vec!["npm".into(), "ci".into()],
+                reason: "test".into(),
+                risk_level: RiskLevel::ProjectWrite,
+                executes_scripts: false,
+                compensating_action: Some(CompensatingAction {
+                    description: "bad comp".into(),
+                    command: vec![],
+                    requires_separate_authorization: false,
+                    risk_level: RiskLevel::ProjectWrite,
+                    executes_scripts: false,
+                }),
+                verification_step: "verify:deps:node".into(),
+            }],
+        };
+        assert!(validate_plan_integrity(&plan_bad_comp, &dir).is_err());
     }
 }
